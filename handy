@@ -1,0 +1,471 @@
+#!/usr/bin/python3
+import gi
+import uuid
+gi.require_version('Gtk','4.0')
+from gi.repository import Gtk as G, GLib, Gdk, Gio
+import sys, os, json, time, subprocess, shutil, math
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, available_timezones
+from pathlib import Path
+from landscape import scene
+
+CONFIG = Path(os.getenv('XDG_CONFIG_HOME', Path.home()/'.config'))/'handy-clock'/'state.json'
+CSS = b"""
+window, .base {background:#111119;color:#f6f5ff;font-family:Lato,sans-serif;font-size:16px;}
+button {background:#272735;color:#dedcea;border:none;box-shadow:none;border-radius:12px;padding:10px 16px;font-weight:600;}
+button:hover {background:#414056;}
+button.flat {background:transparent;color:#aaa9be;}
+button.flat:hover {background:#242432;color:white;}
+button.active {background:#36304f;color:#cec0ff;}
+button.primary {background:#c3acff;color:#201637;}
+button.primary:hover {background:#d8caff;}
+.card {background:#1e1e2b;border-radius:20px;padding:22px;}
+.hero {border-radius:24px;}
+.heading {font-size:23px;font-weight:800;}
+.brand {font-size:20px;font-weight:900;}
+.muted {color:#aaa9bf;font-size:15px;}
+.accent {color:#c5afff;}
+.big {font-size:86px;font-weight:700;letter-spacing:-3px;}
+.digits {font-feature-settings:"tnum";}
+.medium {font-size:37px;font-weight:700;}
+.small {font-size:14px;font-weight:700;letter-spacing:1px;}
+entry,spinbutton,dropdown {min-height:38px;}
+"""
+def box(vertical=False,gap=10):
+    return G.Box(orientation=G.Orientation.VERTICAL if vertical else G.Orientation.HORIZONTAL,spacing=gap)
+
+def add(parent,child,expand=False):
+    if expand: child.set_hexpand(True)
+    parent.append(child)
+    return child
+
+def label(s='',style='',align=0):
+    l=G.Label(label=s,xalign=align,css_classes=style.split())
+    return l
+
+def button(s,fn,style=''):
+    b=G.Button(label=s,css_classes=style.split(),valign=G.Align.CENTER)
+    b.connect('clicked',lambda *_:fn())
+    return b
+
+def clear(b):
+    while b.get_first_child(): b.remove(b.get_first_child())
+
+def duration(seconds):
+    h,r=divmod(int(seconds),3600)
+    return f'{h:02}:{r//60:02}:{r%60:02}'
+
+def next_alarm(a,now):
+    local=datetime.fromtimestamp(now)
+    for i in range(9):
+        d=local.date()+timedelta(days=i)
+        if a['days'] and d.weekday() not in a['days']: continue
+        t=datetime.combine(d,datetime.strptime(a['time'],'%H:%M').time()).timestamp()
+        if t>now: return t
+
+class Clock(G.Application):
+    def __init__(self):
+        super().__init__(application_id='io.handy.Clock', flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.data=json.loads(CONFIG.read_text()) if CONFIG.exists() else dict(
+            cities=['America/New_York','Europe/London','Asia/Tokyo'],alarms=[],timers=[],military=False)
+        for timer in self.data['timers']:
+            if 'id' not in timer:
+                timer.update(id=uuid.uuid4().hex,original=timer['left'])
+                self.save()
+        self.elapsed=0
+        self.start=None
+        self.laps=[]
+        self.boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        watch=self.data.get('watch',{})
+        if watch.get('boot')==self.boot:
+            self.elapsed,self.start,self.laps=watch['elapsed'],watch['start'],watch['laps']
+        self.offset=None
+        self.alerts=[]
+        self.player=None
+        self.ring=0
+
+    def save(self):
+        CONFIG.parent.mkdir(parents=True,exist_ok=True)
+        tmp=CONFIG.with_suffix('.tmp')
+        tmp.write_text(json.dumps(self.data))
+        tmp.replace(CONFIG)
+
+    def do_command_line(self,cmd):
+        args=cmd.get_arguments()[1:]
+        action=args[0] if args else ''
+        control=action in ('timer-pause','timer-resume','timer-reset','timer-stop')
+        background=control or action in ('watch','reset','resume-service','5','10','15','25')
+        if not hasattr(self,'win'):
+            self.build()
+        if control:
+            for t in self.data['timers']:
+                if args[1:]==[t['id']]:
+                    self.timer_action(t,action[6:])
+                    break
+        elif action in ('watch','reset'):
+            self.change_watch(action)
+        elif action in ('5','10','15','25'):
+            self.create(action+' min',int(action)*60)
+        elif action in ('alarms','timer','stopwatch','focus'):
+            self.show_page(['clock','alarms','timer','stopwatch','focus'].index(action))
+        if not background:
+            self.win.present()
+        return 0
+
+    def do_activate(self):
+        self.build()
+        self.win.present()
+
+    def build(self):
+        if hasattr(self,'win'):
+            return
+        G.Settings.get_default().set_property("gtk-application-prefer-dark-theme",True)
+        css=G.CssProvider()
+        css.load_from_data(CSS)
+        G.StyleContext.add_provider_for_display(Gdk.Display.get_default(),css,800)
+        self.win=G.ApplicationWindow(application=self,title='Handy Clock',default_width=992,default_height=656)
+        root=box(True,0)
+        self.win.set_child(root)
+        nav=add(root,box(False,6))
+        nav.set_margin_start(30)
+        nav.set_margin_end(30)
+        nav.set_margin_top(16)
+        nav.set_margin_bottom(16)
+        add(nav,G.Image(icon_name='preferences-system-time-symbolic',pixel_size=25,css_classes=['accent']))
+        add(nav,label('Handy Clock','brand'),True)
+        self.tabs=[]
+        for i,title in enumerate(['Clock','Alarms','Timer','Stopwatch','Focus']):
+            self.tabs.append(add(nav,button(title,lambda i=i:self.show_page(i))))
+        add(nav,button("Widget",lambda:subprocess.Popen([str(Path(__file__).resolve().with_name("widget"))]),"flat"))
+        self.format=add(nav,button('',self.toggle,'active'))
+        self.format.set_margin_start(16)
+        self.banner=add(root,box())
+        content=add(root,G.ScrolledWindow(vexpand=True,hscrollbar_policy=G.PolicyType.NEVER))
+        self.body=box(True,20)
+        for side in ['start','end','bottom']: getattr(self.body,'set_margin_'+side)(30)
+        content.set_child(self.body)
+        self.win.connect('close-request',self.close)
+        self.show_page(0)
+        self.tick()
+        GLib.timeout_add(100,self.tick)
+
+    def close(self,*args):
+        if self.alerts or self.pending() or self.start is not None:
+            self.win.hide()
+            return True
+        return False
+
+    def pending(self):
+        return any(a['due'] for a in self.data['alarms']+self.data['timers'])
+
+    def toggle(self):
+        self.data['military']=not self.data['military']
+        self.save()
+        self.show_page(self.page)
+
+    def show_page(self,i):
+        self.page=i
+        self.format.set_label('24 h' if self.data['military'] else '12 h')
+        for n,b in enumerate(self.tabs): b.set_css_classes(['active' if n==i else 'flat'])
+        clear(self.body)
+        self.updates=[]
+        [self.home,self.alarms,self.timers,self.stopwatch,self.focus][i]()
+        self.refresh()
+
+    def refresh(self):
+        for fn in self.updates: fn()
+
+    def stamp(self,d):
+        return d.strftime('%H:%M' if self.data['military'] else '%-I:%M %p')
+
+    def home(self):
+        hero=add(self.body,G.Overlay(css_classes=['hero'],overflow=G.Overflow.HIDDEN))
+        art=G.DrawingArea(content_height=288)
+        art.set_draw_func(scene)
+        hero.set_child(art)
+        info=box(True,4)
+        info.set_margin_start(38)
+        info.set_valign(G.Align.CENTER)
+        hero.add_overlay(info)
+        add(info,label('LOCAL TIME','small'))
+        row=add(info,box(False,14))
+        main=add(row,label('','big digits'))
+        sec=add(row,label('','heading digits'))
+        date=add(info,label('','brand'))
+        def local():
+            d=datetime.now().astimezone()
+            main.set_text(d.strftime('%H:%M' if self.data['military'] else '%-I:%M'))
+            sec.set_text(d.strftime(':%S' if self.data['military'] else ':%S  %p'))
+            date.set_text(d.strftime('%A, %B %-d  ·  %Z'))
+        self.updates.append(local)
+        row=add(self.body,box())
+        add(row,label('World clock','heading'),True)
+        add(row,button('Plan a meeting',self.plan,'flat'))
+        add(row,button('＋  Add city',self.city,'active'))
+        if self.offset is not None:
+            row=add(self.body,box())
+            add(row,button('− 30 min',lambda:self.shift(-30)))
+            add(row,label('Local preview   '+self.stamp(datetime.fromtimestamp(time.time()+(self.offset or 0)*60))+'   '+f'({self.offset/60:+g} h)','accent',.5),True)
+            add(row,button('+ 30 min',lambda:self.shift(30)))
+            add(row,button('Now',lambda:self.shift(0)))
+        grid=add(self.body,G.Grid(column_spacing=16,row_spacing=16,column_homogeneous=True))
+        for i,name in enumerate(self.data['cities']):
+            card=box(True,8)
+            card.add_css_class('card')
+            grid.attach(card,i%3,i//3,1,1)
+            row=add(card,box())
+            title=add(row,label(name.split('/')[-1].replace('_',' '),'brand'),True)
+            title.set_ellipsize(3)
+            add(row,button('×',lambda name=name:self.remove('cities',name),'flat')).set_tooltip_text('Remove city')
+            clock=add(card,label('','medium digits'))
+            detail=add(card,label('','muted'))
+            def update(zone=ZoneInfo(name),clock=clock,detail=detail):
+                t=time.time()+(self.offset or 0)*60
+                d=datetime.fromtimestamp(t,zone)
+                here=datetime.fromtimestamp(t).astimezone()
+                diff=(d.utcoffset()-here.utcoffset()).total_seconds()/3600
+                day=['Today','Tomorrow','Yesterday'][(d.date()-here.date()).days%3]
+                clock.set_text(self.stamp(d))
+                detail.set_text(f'{"☀" if 6<=d.hour<18 else "☾"}   {day}   ·   {diff:+g} h')
+            self.updates.append(update)
+
+    def shift(self,n):
+        self.offset=self.offset+n if n else None
+        self.show_page(0)
+
+    def plan(self):
+        self.offset=None if self.offset is not None else 60
+        self.show_page(0)
+
+    def dialog(self,title):
+        win=G.Window(title=title,transient_for=self.win,modal=True,default_width=400)
+        body=box(True,14)
+        body.add_css_class('card')
+        win.set_child(body)
+        win.present()
+        return win,body
+
+    def city(self):
+        win,body=self.dialog('Add city')
+        search=add(body,G.SearchEntry(placeholder_text='Search time zones or cities'))
+        results=add(body,box(True,4))
+        zones=sorted(z for z in available_timezones() if '/' in z and not z.startswith(('Etc/','posix/','right/')) and z not in self.data['cities'])
+        def choose(z):
+            self.data['cities'].append(z)
+            win.close()
+            self.changed()
+        def filter_zones(*_):
+            clear(results)
+            matches=[z for z in zones if search.get_text().lower() in z.replace('_',' ').lower()]
+            for z in matches[:7]: add(results,button(z.replace('_',' '),lambda z=z:choose(z)))
+            if not matches: add(results,label('No matching time zone'))
+        search.connect('search-changed',filter_zones)
+        filter_zones()
+
+    def changed(self):
+        self.save()
+        self.show_page(self.page)
+
+    def remove(self,key,item):
+        self.data[key].remove(item)
+        self.changed()
+
+    def card(self):
+        row=add(self.body,box(False,14))
+        row.add_css_class('card')
+        return row
+
+    def alarms(self):
+        row=add(self.body,box())
+        add(row,label('Alarms','heading'),True)
+        add(row,button('＋  New alarm',self.edit,'primary'))
+        add(self.body,label('Active alarms and timers keep running after you close the window. Keep your computer awake.','muted'))
+        for a in self.data['alarms']:
+            row=self.card()
+            add(row,label(self.stamp(datetime.strptime(a['time'],'%H:%M')),'medium'))
+            info=add(row,box(True),True)
+            add(info,label(a['name'],'brand'))
+            add(info,label('  '.join('Mon Tue Wed Thu Fri Sat Sun'.split()[d] for d in a['days']) or 'Once','muted'))
+            switch=add(row,G.Switch(active=bool(a['due']),valign=G.Align.CENTER))
+            def toggle(s,_,a=a):
+                a['due']=next_alarm(a,time.time()) if s.get_active() else None
+                self.save()
+            switch.connect('notify::active',toggle)
+            add(row,button('Edit',lambda a=a:self.edit(a)))
+            add(row,button('Delete',lambda a=a:self.remove('alarms',a)))
+
+    def spin(self,row,value,maximum,minimum=0):
+        s=add(row,G.SpinButton.new_with_range(minimum,maximum,1))
+        s.set_value(value)
+        s.set_wrap(True)
+        return s
+
+    def edit(self,a=None):
+        win,body=self.dialog('Alarm')
+        name=add(body,G.Entry(text=a['name'] if a else '',placeholder_text='Alarm name'))
+        h,m=map(int,(a['time'] if a else '07:00').split(':'))
+        row=add(body,box())
+        add(row,label('Time (24 h)'))
+        hour=self.spin(row,h,23)
+        minute=self.spin(row,m,59)
+        add(body,label('Repeat on selected days or leave blank for once','muted'))
+        row=add(body,box())
+        days=[add(row,G.ToggleButton(label=d,active=bool(a and i in a['days']))) for i,d in enumerate('Mo Tu We Th Fr Sa Su'.split())]
+        def save():
+            item=dict(name=name.get_text().strip() or 'Alarm',time=f'{hour.get_value_as_int():02}:{minute.get_value_as_int():02}',days=[i for i,d in enumerate(days) if d.get_active()])
+            item['due']=next_alarm(item,time.time())
+            if a: a.update(item)
+            else: self.data['alarms'].append(item)
+            win.close()
+            self.changed()
+        add(body,button('Save and enable',save,'primary'))
+
+    def create(self,name,seconds,cycle=None):
+        if seconds<=0: return
+        self.data['timers'].append(dict(name=name,due=time.time()+seconds,left=seconds,cycle=cycle,id=uuid.uuid4().hex,original=seconds))
+        self.changed()
+
+    def timers(self):
+        add(self.body,label('Timers','heading'))
+        row=self.card()
+        name=add(row,G.Entry(placeholder_text='Timer name',valign=G.Align.CENTER),True)
+        mins=self.spin(row,5,999)
+        add(row,label('min'))
+        secs=self.spin(row,0,59)
+        add(row,label('sec'))
+        add(row,button('Start',lambda:self.create(name.get_text().strip() or 'Timer',mins.get_value_as_int()*60+secs.get_value_as_int()),'primary'))
+        row=add(self.body,box())
+        for n in [1,5,10,15,30,60]:
+            add(row,button(f'{n} min',lambda n=n:self.create(f'{n} min',n*60)),True)
+        self.list_timers(False)
+
+    def focus(self):
+        add(self.body,label('Focus sessions','heading'))
+        add(self.body,label('Alternate focused work with short breaks. Each round ends with a sound.','muted'))
+        row=self.card()
+        fields=[]
+        for title,value in [('Work (min)',25),('Break (min)',5),('Rounds',4)]:
+            add(row,label(title))
+            fields.append(self.spin(row,value,99,1))
+        def begin():
+            w,b,n=[f.get_value_as_int() for f in fields]
+            self.create(f'Focus 1 of {n}',w*60,[w,b,n,1,False])
+        add(row,button('Start focus',begin,'primary'))
+        self.list_timers(True)
+
+    def timer_action(self,t,action):
+        if action=='stop':
+            self.data['timers'].remove(t)
+        elif action=='reset':
+            t.update(due=None,left=t['original'])
+        elif action=='pause' and t['due']:
+            t.update(left=max(0,t['due']-time.time()),due=None)
+        elif action=='resume' and not t['due']:
+            t['due']=time.time()+t['left']
+        else:
+            return
+        self.changed()
+
+    def list_timers(self,focus):
+        for t in self.data['timers']:
+            if bool(t['cycle'])!=focus: continue
+            row=self.card()
+            add(row,label(t['name'],'brand'),True)
+            value=add(row,label('','medium digits'))
+            self.updates.append(lambda t=t,v=value:v.set_text(duration(max(0,math.ceil(t['due']-time.time() if t['due'] else t['left'])))))
+            def extend(t=t):
+                t['due' if t['due'] else 'left']+=60
+                self.save()
+            add(row,button('+1 min',extend))
+            add(row,button('Pause' if t['due'] else 'Resume',lambda t=t:self.timer_action(t,'pause' if t['due'] else 'resume')))
+            add(row,button('Cancel',lambda t=t:self.remove('timers',t)))
+
+    def watch_time(self):
+        return self.elapsed+(time.monotonic()-self.start if self.start is not None else 0)
+
+    def change_watch(self,action):
+        if action=='reset':
+            self.elapsed,self.start,self.laps=0,None,[]
+        elif action=='lap':
+            self.laps.append(self.watch_time())
+        elif self.start is None:
+            self.start=time.monotonic()
+        else:
+            self.elapsed,self.start=self.watch_time(),None
+        self.data['watch']=dict(boot=self.boot,elapsed=self.elapsed,start=self.start,laps=self.laps)
+        self.save()
+        if self.page==3:
+            self.show_page(3)
+
+    def stopwatch(self):
+        add(self.body,label('Stopwatch','heading'))
+        value=add(self.body,label('','big digits',.5))
+        def fmt(t): return duration(t)+f'.{int(t*10)%10}'
+        self.updates.append(lambda:value.set_text(fmt(self.watch_time())))
+        row=add(self.body,box())
+        row.set_halign(G.Align.CENTER)
+        add(row,button('Reset',lambda:self.change_watch('reset')))
+        add(row,button('Pause' if self.start is not None else 'Start',lambda:self.change_watch('watch'),'primary'))
+        add(row,button('Lap',lambda:self.change_watch('lap'))).set_sensitive(self.start is not None)
+        for i in reversed(range(len(self.laps))):
+            row=self.card()
+            add(row,label(f'Lap {i+1}'),True)
+            add(row,label('+'+fmt(self.laps[i]-(self.laps[i-1] if i else 0)),'accent digits'))
+            add(row,label(fmt(self.laps[i]),'digits'))
+
+    def sound(self):
+        if shutil.which('paplay'):
+            self.player=subprocess.Popen(['paplay','/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga'])
+        else: self.win.error_bell()
+
+    def alert(self,name):
+        self.alerts.append(name)
+        self.win.present()
+        self.render_alert()
+
+    def render_alert(self):
+        clear(self.banner)
+        if not self.alerts: return
+        add(self.banner,label('    '+self.alerts[0],'heading accent'),True)
+        def dismiss(snooze=False):
+            name=self.alerts.pop(0)
+            if self.player and self.player.poll() is None: self.player.terminate()
+            if snooze: self.create(name,300)
+            self.render_alert()
+        add(self.banner,button('Snooze 5 min',lambda:dismiss(True)))
+        add(self.banner,button('Dismiss',dismiss,'primary'))
+
+    def tick(self):
+        now=time.time()
+        dirty=False
+        for a in self.data['alarms']:
+            if a['due'] and a['due']<=now:
+                a['due']=next_alarm(a,now) if a['days'] else None
+                self.alert(a['name'])
+                dirty=True
+        for t in self.data['timers'][:]:
+            while t['due'] and t['due']<=now:
+                dirty=True
+                if t['cycle']:
+                    w,b,n,i,rest=t['cycle']
+                    if rest or i<n:
+                        i+=int(rest)
+                        t['cycle']=[w,b,n,i,not rest]
+                        t['name']=f'Focus {i} of {n}' if rest else f'Break after round {i}'
+                        t['original']=(w if rest else b)*60
+                        t['due']+=t['original']
+                        if t['due']>now:
+                            self.sound()
+                            self.win.present()
+                        continue
+                self.data['timers'].remove(t)
+                self.alert(t['name']+' complete')
+                break
+        if dirty: self.changed()
+        if self.alerts and now>=self.ring:
+            self.sound()
+            self.ring=now+4
+        self.refresh()
+        return True
+
+if __name__=='__main__': Clock().run(sys.argv)

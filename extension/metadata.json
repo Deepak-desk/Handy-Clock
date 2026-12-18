@@ -1,0 +1,6 @@
+{
+  "uuid": "handy-clock@deepak.local",
+  "name": "Handy Clock Desktop",
+  "description": "Keep the Handy Clock widget below other windows and on all workspaces.",
+  "shell-version": ["50"]
+}
