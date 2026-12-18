@@ -98,3 +98,7 @@ sudo apt install xvfb xauth x11-utils dbus-daemon python3-pil
 The tests use temporary settings and virtual displays. They exercise clock views, timer actions, focus transitions and widget customization. They also regenerate the three screenshots in the project root.
 
 Found a bug? [Open an issue](https://github.com/Deepak-desk/Handy-Clock/issues) with your Linux distribution, desktop environment, display session and steps to reproduce it.
+
+## License
+
+Handy Clock is available under the [MIT License](LICENSE).
